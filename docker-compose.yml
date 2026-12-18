@@ -1,4 +1,4 @@
-services:
+﻿services:
   postgres:
     image: pgvector/pgvector:pg16
     container_name: macs_postgres
@@ -58,6 +58,64 @@ services:
       NEXTAUTH_SECRET: local-dev-nextauth-secret-change-me
       SALT: local-dev-salt-change-me
       TELEMETRY_ENABLED: "false"
+
+  dev_agent:
+    build: .
+    container_name: macs_dev_agent
+    command: uvicorn agents.dev_agent.app:app --host 0.0.0.0 --port 8001
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-agent_user}:${POSTGRES_PASSWORD:-agent_pass}@postgres:5432/${POSTGRES_DB:-agent_system}
+      REDIS_URL: redis://redis:6379/0
+      USE_POSTGRES_CHECKPOINTER: "true"
+    ports:
+      - "8001:8001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  test_agent:
+    build: .
+    container_name: macs_test_agent
+    command: uvicorn agents.test_agent.app:app --host 0.0.0.0 --port 8002
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-agent_user}:${POSTGRES_PASSWORD:-agent_pass}@postgres:5432/${POSTGRES_DB:-agent_system}
+      REDIS_URL: redis://redis:6379/0
+      USE_POSTGRES_CHECKPOINTER: "true"
+    ports:
+      - "8002:8002"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  ui:
+    build: .
+    container_name: macs_ui
+    command: streamlit run ui/app.py --server.address 0.0.0.0 --server.port 8501
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-agent_user}:${POSTGRES_PASSWORD:-agent_pass}@postgres:5432/${POSTGRES_DB:-agent_system}
+      REDIS_URL: redis://redis:6379/0
+      DEV_AGENT_URL: http://dev_agent:8001
+      TEST_AGENT_URL: http://test_agent:8002
+      USE_POSTGRES_CHECKPOINTER: "true"
+    ports:
+      - "8501:8501"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      dev_agent:
+        condition: service_started
+      test_agent:
+        condition: service_started
 
 volumes:
   pgdata:

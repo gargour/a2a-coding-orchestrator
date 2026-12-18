@@ -1,4 +1,4 @@
-import asyncio
+﻿import asyncio
 import os
 import sys
 from typing import Any, TypedDict
@@ -18,6 +18,7 @@ if sys.platform == "win32":
 
 logger = get_json_logger("orchestrator.graph")
 DEV_AGENT_URL = os.getenv("DEV_AGENT_URL", "http://localhost:8001")
+TEST_AGENT_URL = os.getenv("TEST_AGENT_URL", "http://localhost:8002")
 _ASYNC_PG_SETUP_DONE = False
 _FALLBACK_MEMORY_SAVER = MemorySaver()
 
@@ -176,11 +177,81 @@ async def dispatch_to_dev_agent(state: OrchestratorState) -> dict:
     }
 
 
+async def dispatch_to_test_agent(state: OrchestratorState) -> dict:
+    logger.info(
+        "orchestrator dispatching task to test_agent",
+        extra={
+            "trace_id": state["trace_id"],
+            "session_id": state["session_id"],
+            "user_id": state["user_id"],
+            "thread_id": state["thread_id"],
+            "task_id": state["task_id"],
+            "agent_name": "orchestrator",
+            "state": TaskState.WORKING.value,
+        },
+    )
+
+    payload = A2ATaskRequest(
+        task_id=state["task_id"],
+        trace_id=state["trace_id"],
+        session_id=state["session_id"],
+        user_id=state["user_id"],
+        thread_id=state["thread_id"],
+        instruction=state["instruction"],
+    ).model_dump()
+
+    prev_artifacts = dict(state.get("artifacts", {}))
+
+    try:
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            resp = await client.post(f"{TEST_AGENT_URL}/tasks", json=payload)
+            resp.raise_for_status()
+            parsed = A2ATaskResponse.model_validate(resp.json())
+            final_state = parsed.state
+            summary = f"{state.get('summary', '')} | {parsed.summary}".strip(" |")
+            artifacts = {
+                **prev_artifacts,
+                "test_agent": parsed.artifacts,
+                "test_agent_transport": "http_a2a",
+            }
+    except Exception as exc:
+        final_state = state.get("state", TaskState.COMPLETED)
+        summary = f"{state.get('summary', '')} | test_agent unreachable ({exc})".strip(" |")
+        artifacts = {
+            **prev_artifacts,
+            "test_agent_transport": "skipped_unreachable",
+        }
+
+    _emit_langfuse_trace(state, final_state, summary, artifacts)
+    return {
+        "state": final_state,
+        "summary": summary,
+        "artifacts": artifacts,
+    }
+
+
+def _route_after_dev_agent(state: OrchestratorState) -> str:
+    current_state = state.get("state")
+    state_val = current_state.value if isinstance(current_state, TaskState) else str(current_state)
+    if state_val in {TaskState.INPUT_REQUIRED.value, TaskState.FAILED.value}:
+        return END
+    return "dispatch_test_agent"
+
+
 def _build_builder() -> StateGraph:
     builder = StateGraph(OrchestratorState)
     builder.add_node("dispatch_dev_agent", dispatch_to_dev_agent)
+    builder.add_node("dispatch_test_agent", dispatch_to_test_agent)
     builder.add_edge(START, "dispatch_dev_agent")
-    builder.add_edge("dispatch_dev_agent", END)
+    builder.add_conditional_edges(
+        "dispatch_dev_agent",
+        _route_after_dev_agent,
+        {
+            "dispatch_test_agent": "dispatch_test_agent",
+            END: END,
+        },
+    )
+    builder.add_edge("dispatch_test_agent", END)
     return builder
 
 
