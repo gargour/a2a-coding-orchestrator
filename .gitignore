@@ -1,0 +1,9 @@
+$gitignore = @'
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.env
+*.log
+'@
+[IO.File]::WriteAllText((Join-Path (Get-Location).Path ".gitignore"), $gitignore, [Text.UTF8Encoding]::new($false))

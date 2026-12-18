@@ -1,0 +1,22 @@
+{
+  "name": "dev_agent",
+  "description": "Implements code changes, runs syntax checks, and executes pytest in demo-repo via MCP.",
+  "url": "http://localhost:8001",
+  "version": "0.1.0",
+  "authentication_schemes": [
+    "none"
+  ],
+  "skills": [
+    {
+      "id": "code-and-test",
+      "name": "Code and Test",
+      "description": "Edits Python files in demo-repo and runs pytest validation.",
+      "tags": [
+        "python",
+        "fastapi",
+        "pytest",
+        "mcp"
+      ]
+    }
+  ]
+}
