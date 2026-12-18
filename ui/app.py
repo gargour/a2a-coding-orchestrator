@@ -2,7 +2,9 @@ import asyncio
 import os
 import sys
 import uuid
+import psycopg
 import streamlit as st
+from dotenv import load_dotenv
 from orchestrator.graph import (
     get_thread_state,
     resume_orchestrator_task,
@@ -11,8 +13,33 @@ from orchestrator.graph import (
 from shared.a2a_models import TaskState
 from shared.observability import get_langfuse_client
 
+load_dotenv()
+
 if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
+
+def fetch_recent_threads(limit: int = 20) -> list[str]:
+    """Fetch recent distinct thread IDs from PostgreSQL checkpoints table."""
+    db_url = os.getenv("DATABASE_URL")
+    if not db_url:
+        return []
+    try:
+        with psycopg.connect(db_url) as conn:
+            rows = conn.execute(
+                """
+                SELECT thread_id
+                FROM checkpoints
+                GROUP BY thread_id
+                ORDER BY MAX(checkpoint_id) DESC
+                LIMIT %s;
+                """,
+                (limit,),
+            ).fetchall()
+            return [r[0] for r in rows]
+    except Exception:
+        return []
+
 
 st.set_page_config(page_title="Multi-Agent Coding Orchestrator", layout="wide")
 st.title("Multi-Agent Coding Orchestrator")
@@ -34,6 +61,38 @@ st.caption(
     f"Observability (Langfuse): {'enabled' if langfuse_client is not None else 'disabled (no keys)'} | "
     f"Checkpointer: {'PostgreSQL (AsyncPostgresSaver)' if use_postgres else 'In-memory (MemorySaver)'}"
 )
+
+# Sidebar: Recent Threads from PostgreSQL
+with st.sidebar:
+    st.header("Recent Threads")
+    if use_postgres:
+        recent_threads = fetch_recent_threads(limit=25)
+        if recent_threads:
+            selected_thread = st.selectbox(
+                "Select a saved thread",
+                options=recent_threads,
+                index=0,
+            )
+            if st.button("Load Selected Thread", use_container_width=True):
+                st.session_state.thread_id = selected_thread
+                with st.spinner(f"Loading checkpoint for {selected_thread}..."):
+                    saved = asyncio.run(get_thread_state(selected_thread))
+                if saved:
+                    st.session_state.last_result = saved
+                    if saved.get("instruction"):
+                        st.session_state.last_instruction = saved["instruction"]
+                    st.rerun()
+                else:
+                    st.info(f"No saved state found for `{selected_thread}`.")
+        else:
+            st.caption("No threads saved in PostgreSQL yet.")
+    else:
+        st.caption("Enable PostgreSQL checkpointer to browse recent threads.")
+
+    if st.button("New Thread", use_container_width=True):
+        st.session_state.thread_id = f"th-{uuid.uuid4().hex[:8]}"
+        st.session_state.last_result = None
+        st.rerun()
 
 col1, col2 = st.columns(2)
 with col1:
@@ -91,13 +150,27 @@ if last_res is not None:
 
     if state_str == TaskState.INPUT_REQUIRED.value:
         st.warning("Human approval required before running this instruction.")
-        if st.button("Approve & Resume"):
-            with st.spinner("Resuming approved task from checkpoint..."):
-                res = asyncio.run(
-                    resume_orchestrator_task(
-                        thread_id=st.session_state.thread_id,
-                        approved=True,
+        action_col1, action_col2, _ = st.columns([1, 1, 3])
+        with action_col1:
+            if st.button("Approve & Resume", type="primary"):
+                with st.spinner("Resuming approved task from checkpoint..."):
+                    res = asyncio.run(
+                        resume_orchestrator_task(
+                            thread_id=st.session_state.thread_id,
+                            approved=True,
+                        )
                     )
-                )
-            st.session_state.last_result = res
-            st.rerun()
+                st.session_state.last_result = res
+                st.rerun()
+        with action_col2:
+            if st.button("Reject / Cancel"):
+                st.session_state.last_result = {
+                    "state": TaskState.FAILED.value,
+                    "summary": "Task rejected by human reviewer.",
+                    "artifacts": {
+                        "approved": False,
+                        "rejected_by_user": True,
+                        "thread_id": st.session_state.thread_id,
+                    },
+                }
+                st.rerun()
