@@ -35,6 +35,14 @@ class OrchestratorState(TypedDict):
     artifacts: dict[str, Any]
 
 
+def _is_postgres_enabled() -> bool:
+    return os.getenv("USE_POSTGRES_CHECKPOINTER", "false").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
 def _emit_langfuse_trace(
     state: OrchestratorState,
     final_state: TaskState,
@@ -183,6 +191,34 @@ def build_orchestrator_graph(use_checkpointer: bool = True):
     return builder.compile()
 
 
+async def get_thread_state(thread_id: str) -> dict[str, Any] | None:
+    """Return the latest saved state values for a given thread_id, if present."""
+    global _ASYNC_PG_SETUP_DONE
+    settings = get_settings()
+    config = {"configurable": {"thread_id": thread_id}}
+
+    if _is_postgres_enabled() and settings.database_url:
+        try:
+            from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver  # type: ignore
+
+            async with AsyncPostgresSaver.from_conn_string(settings.database_url) as saver:
+                if not _ASYNC_PG_SETUP_DONE and hasattr(saver, "setup"):
+                    await saver.setup()
+                    _ASYNC_PG_SETUP_DONE = True
+                graph = _build_builder().compile(checkpointer=saver)
+                snap = await graph.aget_state(config)
+                return dict(snap.values) if snap and snap.values else None
+        except Exception as exc:
+            logger.warning(
+                f"AsyncPostgresSaver state read failed ({exc}), checking fallback memory",
+                extra={"thread_id": thread_id, "agent_name": "orchestrator", "state": "working"},
+            )
+
+    graph = _build_builder().compile(checkpointer=_FALLBACK_MEMORY_SAVER)
+    snap = await graph.aget_state(config)
+    return dict(snap.values) if snap and snap.values else None
+
+
 async def run_orchestrator_task(
     instruction: str,
     trace_id: str,
@@ -194,11 +230,6 @@ async def run_orchestrator_task(
 ) -> dict[str, Any]:
     global _ASYNC_PG_SETUP_DONE
     settings = get_settings()
-    use_postgres = os.getenv("USE_POSTGRES_CHECKPOINTER", "false").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-    }
     initial: OrchestratorState = {
         "task_id": task_id,
         "trace_id": trace_id,
@@ -213,7 +244,7 @@ async def run_orchestrator_task(
     }
     config = {"configurable": {"thread_id": thread_id}}
 
-    if use_postgres and settings.database_url:
+    if _is_postgres_enabled() and settings.database_url:
         try:
             from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver  # type: ignore
 
@@ -239,3 +270,22 @@ async def run_orchestrator_task(
 
     graph = _build_builder().compile(checkpointer=_FALLBACK_MEMORY_SAVER)
     return await graph.ainvoke(initial, config=config)
+
+
+async def resume_orchestrator_task(
+    thread_id: str,
+    approved: bool = True,
+) -> dict[str, Any]:
+    """Load a saved thread_id state and re-run it with the updated approval flag."""
+    saved = await get_thread_state(thread_id)
+    if not saved:
+        raise ValueError(f"No saved state found for thread_id='{thread_id}'")
+    return await run_orchestrator_task(
+        instruction=saved["instruction"],
+        trace_id=saved["trace_id"],
+        session_id=saved["session_id"],
+        user_id=saved["user_id"],
+        thread_id=thread_id,
+        task_id=saved["task_id"],
+        approved=approved,
+    )
